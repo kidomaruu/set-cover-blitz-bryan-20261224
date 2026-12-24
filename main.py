@@ -1,267 +1,266 @@
-"""Exact minimum set cover solver.
-
-Per instance: dedupe and dominance-filter subsets, remap elements so the
-rarest element is the lowest bit, get an upper bound from greedy plus a
-rarity-weighted beam search, a lower bound from a packing bound and a
-subset-size prefix bound, then prove optimality with an IDA* decision
-search ("cover in <= K subsets?") branching on the rarest uncovered
-element with gain filtering, candidate dominance filtering, a packing
-bound at every node, and a transposition memo.
-"""
-
 import os
-import sys
 
-sys.setrecursionlimit(10000)
+# Exact minimum set cover.
+#  - elements remapped rarest-first, so the lowest set bit of the remaining
+#    mask is always a rarest uncovered element (branching / beam expansion)
+#  - dominated sets dropped; elements that are always covered together with
+#    a rarer element dropped; singleton-frequency elements forced
+#  - incumbent from a width-32 beam search scored by remaining count plus
+#    rare-element residue
+#  - optimality proved by decision DFS at ub-1 with gain-prefix, static
+#    packing and dynamic packing lower bounds plus failure memoisation
 
 
-def _solve_one(universe_size, subsets):
-    full0 = (1 << universe_size) - 1
-    union = 0
-    for s in subsets:
-        union |= s
-    if union != full0:
+def solve_one(U, raw, freq):
+    if 0 in freq:
         return -1
-    if full0 == 0:
-        return 0
-
-    # Dedupe, drop empties, remove subsets dominated by another subset.
-    subs = list({s for s in subsets if s})
-    subs = sorted(subs, key=int.bit_count, reverse=True)
+    order = sorted(range(U), key=freq.__getitem__)
+    pos = [0] * U
+    for i, e in enumerate(order):
+        pos[e] = i
+    P = [1 << pos[e] for e in range(U)]
+    sets = []
+    seen = set()
+    for s in raw:
+        t = 0
+        m = s
+        while m:
+            b = m & -m
+            t |= P[b.bit_length() - 1]
+            m ^= b
+        if t and t not in seen:
+            seen.add(t)
+            sets.append(t)
+    sets.sort(key=int.bit_count, reverse=True)
+    # drop dominated sets (subset of a kept set; a dominator must contain
+    # the candidate's rarest element)
     kept = []
-    for s in subs:
-        for t in kept:
-            if s & ~t == 0:
+    by_rarest = [[] for _ in range(U)]
+    for s in sets:
+        r = (s & -s).bit_length() - 1
+        dominated = False
+        for k in by_rarest[r]:
+            if s | k == k:
+                dominated = True
                 break
-        else:
+        if not dominated:
             kept.append(s)
-    subs = kept
-
-    # Element frequencies and conflict masks (elements sharing a subset).
-    freq = {}
-    conf = {}
-    for s in subs:
-        m = s
-        while m:
-            b = m & -m
-            freq[b] = freq.get(b, 0) + 1
-            conf[b] = conf.get(b, 0) | s
-            m ^= b
-
-    # Remap elements: rarest first, so the rarest uncovered element of any
-    # mask is its lowest set bit.
-    elems = sorted(freq, key=lambda b: (freq[b], conf[b].bit_count()))
-    n = len(elems)
-    remap = {b: i for i, b in enumerate(elems)}
-    nsubs = []
-    for s in subs:
-        ns = 0
-        m = s
-        while m:
-            b = m & -m
-            ns |= 1 << remap[b]
-            m ^= b
-        nsubs.append(ns)
-    subs = nsubs
-
-    esubs = [[] for _ in range(n)]  # subsets covering each element
-    conf = [0] * n
-    fr = [0] * n
-    for s in subs:
+            m = s
+            while m:
+                b = m & -m
+                by_rarest[b.bit_length() - 1].append(s)
+                m ^= b
+    sets = kept
+    cover = [[] for _ in range(U)]
+    conflict = [0] * U
+    for s in sets:
         m = s
         while m:
             b = m & -m
             e = b.bit_length() - 1
-            esubs[e].append(s)
-            fr[e] += 1
-            conf[e] |= s
+            cover[e].append(s)
+            conflict[e] |= s
             m ^= b
-    for e in range(n):
-        esubs[e] = sorted(esubs[e], key=int.bit_count, reverse=True)
-    confd = {1 << e: conf[e] for e in range(n)}
-    full = (1 << n) - 1
-
-    # Prefix sums of subset sizes, largest first: r subsets cover at most
-    # pref[r] elements.
+    rem = (1 << U) - 1
+    # element dominance: e2 is redundant if every set covering some e1 also
+    # covers e2, i.e. e2 lies in the intersection of e1's sets.  Equal-cover
+    # pairs keep the lower index so a representative always survives.
+    inter = []
+    for e in range(U):
+        acc = rem
+        for s in cover[e]:
+            acc &= s
+        inter.append(acc)
+    for e1 in range(U):
+        m = inter[e1] & ~(1 << e1)
+        while m:
+            b = m & -m
+            e2 = b.bit_length() - 1
+            m ^= b
+            if e2 < e1 and (inter[e2] >> e1) & 1:
+                continue
+            rem &= ~b
+    # forced sets from singleton-frequency elements
+    forced = 0
+    for e in range(U):
+        if len(cover[e]) == 1 and (rem >> e) & 1:
+            rem &= ~cover[e][0]
+            forced += 1
+    if not rem:
+        return forced
+    # gain-prefix bound data
     pref = [0]
-    for x in sorted((s.bit_count() for s in subs), reverse=True):
-        pref.append(pref[-1] + x)
-
-    # Lower bound: greedy packing (elements no two in one subset) in
-    # rarest-first order, and the size-prefix bound.
-    rem = full
+    for s in sets:
+        pref.append(pref[-1] + s.bit_count())
+    pref += [10 ** 9] * (U + 2)
+    # static packing bounds: greedy independent sets in the conflict graph
+    deg = [c.bit_count() for c in conflict]
+    packs = []
+    for bo in (list(range(U)), sorted(range(U), key=deg.__getitem__)):
+        for rot in range(0, U, max(1, U // 6)):
+            seq = bo[rot:] + bo[:rot]
+            avail = rem
+            pack = 0
+            for e in seq:
+                if (avail >> e) & 1:
+                    pack |= 1 << e
+                    avail &= ~conflict[e]
+                    if not avail:
+                        break
+            if pack not in packs:
+                packs.append(pack)
+    packs.sort(key=int.bit_count, reverse=True)
+    packs = packs[:10]
+    pc = rem.bit_count()
     lb = 0
-    while rem:
-        b = rem & -rem
+    while pref[lb] < pc:
         lb += 1
-        rem &= ~confd[b]
-    i = 0
-    while pref[i] < n:
-        i += 1
-    if i > lb:
-        lb = i
+    if packs and packs[0].bit_count() > lb:
+        lb = packs[0].bit_count()
 
-    # Rarity weights: an uncovered rare element is expensive to leave for
-    # later, so beam states are scored by weighted uncovered mass. Gains
-    # are small masks, so a bit loop beats building lookup tables.
-    wts = [100 // fr[e] for e in range(n)]
-
-    def wsum(mask):
-        total = 0
-        while mask:
-            b = mask & -mask
-            total += wts[b.bit_length() - 1]
-            mask ^= b
-        return total
-
-    # Upper bound: greedy by gain, rarity weight as tie-break.
-    unc = full
+    # beam incumbent
+    full = (1 << U) - 1
+    states = [rem]
     ub = 0
-    while unc:
-        best = 0
-        bg = -1
-        bw = -1
-        for s in subs:
-            g = s & unc
-            gc = g.bit_count()
-            if gc > bg or (gc == bg and gc > 0):
-                gw = wsum(g)
-                if gc > bg or gw > bw:
-                    bg = gc
-                    bw = gw
-                    best = s
-        unc &= ~best
+    while states:
         ub += 1
-    if ub == lb:
-        return ub
-
-    # Beam search for a better upper bound, branching on the rarest
-    # uncovered element, states scored by rarity-weighted uncovered mass.
-    # Only an improvement over greedy matters, and a gap of one is settled
-    # directly by the decision search below.
-    if ub - lb >= 2:
-        width = 16
-        states = [(wsum(full), full)]
-        depth = 0
-        while depth < ub - 1:
-            cand = {}
-            for sc, unc in states:
-                e = (unc & -unc).bit_length() - 1
-                gains = [s & unc for s in esubs[e]]
-                gains = sorted(gains, key=int.bit_count, reverse=True)
-                keptg = []
-                for g in gains:
-                    for k in keptg:
-                        if g & ~k == 0:
-                            break
-                    else:
-                        keptg.append(g)
-                        nu = unc & ~g
-                        if nu not in cand:
-                            cand[nu] = sc - wsum(g)
-            depth += 1
-            if 0 in cand:
-                ub = depth
-                break
-            items = [(sc, unc) for unc, sc in cand.items()]
-            items = sorted(items)
-            states = items[:width]
-        if ub == lb:
-            return ub
-
-    memo = {}
-
-    def dfs(unc, r):
-        if unc == 0:
-            return True
-        if r == 0:
-            return False
-        pc = unc.bit_count()
-        if pc > pref[r]:
-            return False
-        if r == 1:
-            e = (unc & -unc).bit_length() - 1
-            for s in esubs[e]:
-                if s & unc == unc:
-                    return True
-            return False
-        # Packing bound: rarest-first maximal packing of uncovered elements.
-        rem = unc
-        cnt = 0
-        while rem:
-            b = rem & -rem
-            cnt += 1
-            if cnt > r:
-                return False
-            rem &= ~confd[b]
-        seen = memo.get(unc)
-        if seen is not None and seen >= r:
-            return False
-        # Branch on the rarest uncovered element. A candidate must gain at
-        # least `need` new elements (the other r-1 subsets cover at most
-        # pref[r-1]), and dominated gains are dropped.
-        need = pc - pref[r - 1]
-        e = (unc & -unc).bit_length() - 1
-        gains = [s & unc for s in esubs[e]]
-        gains = sorted(gains, key=int.bit_count, reverse=True)
-        keptg = []
-        for g in gains:
-            if g.bit_count() < need:
-                break
-            for k in keptg:
-                if g & ~k == 0:
+        seen = set()
+        children = []
+        for mask in states:
+            e = (mask & -mask).bit_length() - 1
+            for s in cover[e]:
+                child = mask & ~s
+                if not child:
+                    states = []
                     break
+                if child not in seen:
+                    seen.add(child)
+                    score = child.bit_count() * 8 + (child & 65535).bit_count()
+                    children.append((score << U) | child)
             else:
-                keptg.append(g)
-        for g in keptg:
-            if dfs(unc & ~g, r - 1):
-                return True
-        if memo.get(unc, -1) < r:
-            memo[unc] = r
-        return False
+                continue
+            break
+        else:
+            if len(children) > 32:
+                children = sorted(children)[:32]
+            states = [x & full for x in children]
+    if ub <= lb:
+        return forced + ub
 
-    for k in range(lb, ub):
-        memo.clear()
-        if dfs(full, k):
-            return k
-    return ub
+    # decision DFS: is there a cover of rem with k sets?
+    def prove(k):
+        packs_by_r = [tuple(p for p in packs if p.bit_count() > r)
+                      for r in range(k + 1)]
+        failed = {}
 
+        def dfs(rem, r, pc):
+            if pc > pref[r]:
+                return False
+            for p in packs_by_r[r]:
+                if (p & rem).bit_count() > r:
+                    return False
+            # dynamic packing bound, rarest-first greedy
+            avail = rem
+            cnt = 0
+            while avail:
+                e = (avail & -avail).bit_length() - 1
+                cnt += 1
+                if cnt > r:
+                    break
+                avail &= ~conflict[e]
+            if cnt > r:
+                failed[rem] = r
+                return False
+            prev = failed.get(rem)
+            if prev is not None and prev >= r:
+                return False
+            e = (rem & -rem).bit_length() - 1
+            if r == 1:
+                for s in cover[e]:
+                    if s & rem == rem:
+                        return True
+                failed[rem] = 1
+                return False
+            if r == 2:
+                lim = pref[1]
+                for s in cover[e]:
+                    need = rem & ~s
+                    if not need:
+                        return True
+                    if need.bit_count() > lim:
+                        continue
+                    e2 = (need & -need).bit_length() - 1
+                    for t in cover[e2]:
+                        if t & need == need:
+                            return True
+                failed[rem] = 2
+                return False
+            lim = pref[r - 1]
+            for s in cover[e]:
+                g = s & rem
+                gc = g.bit_count()
+                if gc == pc:
+                    return True
+                if pc - gc > lim:
+                    continue
+                if dfs(rem & ~g, r - 1, pc - gc):
+                    return True
+            prev = failed.get(rem)
+            if prev is None or r > prev:
+                failed[rem] = r
+            return False
 
-def solve_bytes(data):
-    nums = list(map(int, data.split()))
-    if not nums:
-        return b""
-    t = nums[0]
-    pos = 1
-    out = []
-    for _ in range(t):
-        u = nums[pos]
-        m = nums[pos + 1]
-        pos += 2
-        subsets = []
-        for _ in range(m):
-            k = nums[pos]
-            pos += 1
-            mask = 0
-            for _ in range(k):
-                mask |= 1 << nums[pos]
-                pos += 1
-            subsets.append(mask)
-        out.append(str(_solve_one(u, subsets)))
-    return ("\n".join(out) + "\n").encode()
+        return dfs(rem, k, pc)
+
+    while ub > lb:
+        if prove(ub - 1):
+            ub -= 1
+        else:
+            break
+    return forced + ub
 
 
 def main():
-    names = [name for name in os.listdir("/input")
-             if os.path.isfile(os.path.join("/input", name))]
-    name = names[0]
-    with open(os.path.join("/input", name), "rb") as fh:
-        data = fh.read()
-    result = solve_bytes(data)
+    inp = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
+    outp = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
+    name = os.listdir(inp)[0]
+    with open(os.path.join(inp, name), "rb") as f:
+        data = list(map(int, f.read().split()))
+    if not data:
+        return
+    t = data[0]
+    idx = 1
+    n = len(data)
+    out = []
+    cache = {}
+    for _ in range(t):
+        if idx >= n:
+            break
+        U = data[idx]
+        M = data[idx + 1]
+        idx += 2
+        raw = []
+        freq = [0] * U
+        for _ in range(M):
+            k = data[idx]
+            idx += 1
+            mask = 0
+            for j in range(idx, idx + k):
+                e = data[j]
+                mask |= 1 << e
+                freq[e] += 1
+            idx += k
+            raw.append(mask)
+        key = (U, tuple(raw))
+        ans = cache.get(key)
+        if ans is None:
+            ans = solve_one(U, raw, freq)
+            cache[key] = ans
+        out.append(str(ans))
+    os.makedirs(outp, exist_ok=True)
     stem = name.rsplit(".", 1)[0] if "." in name else name
-    os.makedirs("/output", exist_ok=True)
-    with open(os.path.join("/output", stem + ".out"), "wb") as fh:
-        fh.write(result)
+    with open(os.path.join(outp, stem + ".out"), "w") as f:
+        f.write("\n".join(out) + ("\n" if out else ""))
 
 
 if __name__ == "__main__":
